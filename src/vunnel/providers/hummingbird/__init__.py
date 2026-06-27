@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 from vunnel import provider, result, schema
 from vunnel.utils import timer
 
-from .csaf_client import CSAFVEXClient
 from .parser import Parser
 
 if TYPE_CHECKING:
@@ -22,30 +21,27 @@ class Config:
             existing_results=result.ResultStatePolicy.DELETE_BEFORE_WRITE,
         ),
     )
-    request_timeout: int = 125
-    parallelism: int = 16
+    git_url: str = "https://github.com/rsturla/rhcve-osv-data.git"
+    git_branch: str = "main"
 
 
 class Provider(provider.Provider):
-    __schema__ = schema.CSAFVEXSchema()
+    __schema__ = schema.OSVSchema()
     __distribution_version__ = int(__schema__.major_version)
-
-    _namespace = "hummingbird"
 
     def __init__(self, root: str, config: Config | None = None):
         if not config:
             config = Config()
         super().__init__(root, runtime_cfg=config.runtime)
         self.config = config
-        self.urls = [CSAFVEXClient.default_url()]
 
         self.logger.debug(f"config: {config}")
 
         self.parser = Parser(
-            workspace=self.workspace,
+            ws=self.workspace,
             logger=self.logger,
-            max_workers=self.config.parallelism,
-            skip_download=self.runtime_cfg.skip_download,
+            git_url=config.git_url,
+            git_branch=config.git_branch,
         )
 
         # this provider requires the previous state from former runs
@@ -59,14 +55,28 @@ class Provider(provider.Provider):
     def tags(cls) -> list[str]:
         return ["vulnerability", "os"]
 
+    @classmethod
+    def compatible_schema(cls, schema_version: str) -> schema.Schema | None:
+        candidate = schema.OSVSchema(schema_version)
+        if candidate.major_version == cls.__schema__.major_version:
+            return candidate
+        return None
+
     def update(self, last_updated: datetime.datetime | None) -> tuple[list[str], int]:
         with timer(self.name(), self.logger):
             with self.results_writer() as writer:
-                for cve_id, csaf_doc in self.parser.get():
+                for vuln_id, vuln_schema_version, record in self.parser.get():
+                    vuln_schema = self.compatible_schema(vuln_schema_version)
+                    if not vuln_schema:
+                        self.logger.warning(
+                            f"skipping {vuln_id} with schema version {vuln_schema_version} "
+                            f"(incompatible with {self.__schema__.version})",
+                        )
+                        continue
                     writer.write(
-                        identifier=os.path.join(self._namespace, cve_id),
-                        schema=self.__schema__,
-                        payload=csaf_doc.to_dict(),
+                        identifier=os.path.join("hummingbird", vuln_id.lower()),
+                        schema=vuln_schema,
+                        payload=record,
                     )
 
-            return self.urls, len(writer)
+            return self.parser.urls, len(writer)
